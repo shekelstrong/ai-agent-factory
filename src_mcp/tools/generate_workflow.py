@@ -1,34 +1,6 @@
-"""generate_workflow: генерация n8n workflow JSON."""
+"""generate_workflow: генерация n8n workflow JSON (3 шаблона + custom)."""
 
-import json
 import uuid
-from typing import Optional
-
-
-# Базовый шаблон n8n workflow
-BASE_NODES = {
-    "webhook": {
-        "parameters": {
-            "httpMethod": "POST",
-            "path": "agent-trigger",
-            "responseMode": "responseNode",
-        },
-        "name": "Webhook",
-        "type": "n8n-nodes-base.webhook",
-        "typeVersion": 1,
-        "position": [240, 300],
-    },
-    "respond": {
-        "parameters": {
-            "respondWith": "json",
-            "responseBody": "={{ JSON.stringify($json) }}",
-        },
-        "name": "Respond",
-        "type": "n8n-nodes-base.respondToWebhook",
-        "typeVersion": 1,
-        "position": [1100, 300],
-    },
-}
 
 
 async def run(spec: dict, template: str = "custom") -> dict:
@@ -41,64 +13,89 @@ async def run(spec: dict, template: str = "custom") -> dict:
     Returns:
         Словарь с workflow JSON и инструкцией.
     """
-    if template == "lead-qualifier" or spec.get("task_type") == "lead-qualifier":
-        workflow = _lead_qualifier_template(spec)
-    elif template == "email-classifier" or spec.get("task_type") == "email-classifier":
-        workflow = _email_classifier_template(spec)
-    elif template == "rag-chatbot" or spec.get("task_type") == "rag-chatbot":
-        workflow = _rag_chatbot_template(spec)
+    task_type = spec.get("task_type") or "custom"
+    if template == "custom" and task_type != "custom":
+        template = task_type
+
+    if template == "lead-qualifier":
+        workflow = _lead_qualifier(spec)
+    elif template == "email-classifier":
+        workflow = _email_classifier(spec)
+    elif template == "rag-chatbot":
+        workflow = _rag_chatbot(spec)
     else:
-        workflow = _custom_template(spec)
+        workflow = _custom_webhook(spec)
 
     return {
         "workflow": workflow,
         "valid_for_n8n_version": "1.0+",
         "instructions": [
-            "1. Открой n8n → Workflows → Import from File",
+            "1. Открой n8n -> Workflows -> Import from File",
             "2. Выбери этот JSON",
             "3. Заполни credentials: OpenAI/Anthropic API key",
-            "4. Нажми Save и активируй",
+            "4. Save и активируй",
         ],
     }
 
 
-def _node_id():
+def _node_id() -> str:
     return str(uuid.uuid4())[:8]
 
 
-def _lead_qualifier_template(spec: dict) -> dict:
-    """Lead qualifier: webhook → LLM (qualify) → branch → CRM + Telegram."""
-    webhook_id = _node_id()
-    code_id = _node_id()
-    branch_id = _node_id()
-    crm_id = _node_id()
-    notify_id = _node_id()
-    respond_id = _node_id()
+def _webhook_node(name: str = "Webhook") -> dict:
+    return {
+        "parameters": {
+            "httpMethod": "POST",
+            "path": "agent-trigger",
+            "responseMode": "responseNode",
+        },
+        "name": name,
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 1,
+        "position": [240, 300],
+    }
+
+
+def _respond_node() -> dict:
+    return {
+        "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ JSON.stringify($json) }}",
+        },
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1,
+        "position": [1100, 300],
+    }
+
+
+def _lead_qualifier(spec: dict) -> dict:
+    """Lead qualifier: webhook -> LLM (qualify) -> branch -> CRM + Telegram."""
+    source = spec.get("sources", ["webhook"])[0] if spec.get("sources") else "webhook"
+    model = spec.get("model", "anthropic/claude-3.5-sonnet")
+
+    js_code = (
+        "const lead = {\\n"
+        "  name: $json.body.name || 'unknown',\\n"
+        "  message: $json.body.message || '',\\n"
+        f"  source: $json.body.source || '{source}',\\n"
+        "  timestamp: new Date().toISOString(),\\n"
+        "};\\n"
+        "const prompt = 'Квалифицируй лида. Имя: ' + lead.name + ', Сообщение: ' + lead.message + '. "
+        'Верни JSON: {"score": 0-100, "category": "hot/warm/cold", "summary": "...", "next_action": "call/send_info/ignore"}\';\\n'
+        "return { json: { lead, prompt } };"
+    )
 
     return {
         "name": "Lead Qualifier",
         "nodes": [
-            BASE_NODES["webhook"],
+            _webhook_node(),
             {
-                "parameters": {
-                    "mode": "runOnceForEachItem",
-                    "jsCode": f"""
-// Готовим входные данные для LLM
-const lead = {{
-    name: $json.body.name || 'unknown',
-    message: $json.body.message || '',
-    source: $json.body.source || '{spec['sources'][0] if spec['sources'] else 'webhook'}',
-    timestamp: new Date().toISOString(),
-}};
-
-return {{ json: {{ lead, prompt: `Квалифицируй лида для продукта.\\n\\nИмя: ${{lead.name}}\\nСообщение: ${{lead.message}}\\n\\nВерни JSON: {{"score": 0-100, "category": "hot/warm/cold", "summary": "краткое резюме", "next_action": "call/send_info/ignore"}}` }} }};
-""".strip(),
-                },
+                "parameters": {"mode": "runOnceForEachItem", "jsCode": js_code},
                 "name": "Code",
                 "type": "n8n-nodes-base.code",
                 "typeVersion": 2,
                 "position": [460, 300],
-                "id": code_id,
             },
             {
                 "parameters": {
@@ -114,7 +111,7 @@ return {{ json: {{ lead, prompt: `Квалифицируй лида для пр�
                     "sendBody": True,
                     "bodyParameters": {
                         "parameters": [
-                            {"name": "model", "value": spec.get("model", "anthropic/claude-3.5-sonnet")},
+                            {"name": "model", "value": model},
                             {"name": "messages", "value": '[{"role": "user", "content": "{{$json.prompt}}"}]'},
                             {"name": "response_format", "value": '{"type": "json_object"}'},
                         ]
@@ -127,12 +124,10 @@ return {{ json: {{ lead, prompt: `Квалифицируй лида для пр�
             },
             {
                 "parameters": {
-                    "rules": {
-                        "values": [
-                            {"conditions": {"options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict"}, "conditions": [{"leftValue": "={{$json.category}}", "rightValue": "hot", "operator": {"type": "string", "operation": "equals"}}], "renameOutput": True, "outputKey": "hot"},
-                            {"conditions": {"options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict"}, "conditions": [{"leftValue": "={{$json.category}}", "rightValue": "warm", "rightValue": "warm", "operator": {"type": "string", "operation": "equals"}}], "renameOutput": True, "outputKey": "warm"},
-                        ]
-                    },
+                    "rules": {"values": [
+                        {"conditions": {"options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict"}, "conditions": [{"leftValue": "={{$json.category}}", "rightValue": "hot", "operator": {"type": "string", "operation": "equals"}}]}, "renameOutput": True, "outputKey": "hot"},
+                        {"conditions": {"options": {"caseSensitive": True, "leftValue": "", "typeValidation": "strict"}, "conditions": [{"leftValue": "={{$json.category}}", "rightValue": "warm", "operator": {"type": "string", "operation": "equals"}}]}, "renameOutput": True, "outputKey": "warm"},
+                    ]},
                 },
                 "name": "Branch",
                 "type": "n8n-nodes-base.switch",
@@ -140,12 +135,7 @@ return {{ json: {{ lead, prompt: `Квалифицируй лида для пр�
                 "position": [900, 300],
             },
             {
-                "parameters": {
-                    "method": "POST",
-                    "url": "https://your-crm.com/api/leads",
-                    "sendHeaders": True,
-                    "sendBody": True,
-                },
+                "parameters": {"method": "POST", "url": "https://your-crm.com/api/leads", "sendHeaders": True, "sendBody": True},
                 "name": "Add to CRM",
                 "type": "n8n-nodes-base.httpRequest",
                 "typeVersion": 4.1,
@@ -154,25 +144,20 @@ return {{ json: {{ lead, prompt: `Квалифицируй лида для пр�
             {
                 "parameters": {
                     "chatId": "={{$env.MANAGER_TELEGRAM_ID}}",
-                    "text": "🔥 HOT LEAD\\n\\n{{$json.summary}}\\n\\nScore: {{$json.score}}",
+                    "text": "HOT LEAD\n\n{{$json.summary}}\n\nScore: {{$json.score}}",
                 },
                 "name": "Notify Manager",
                 "type": "n8n-nodes-base.telegram",
                 "typeVersion": 1,
                 "position": [1120, 500],
             },
-            BASE_NODES["respond"],
+            _respond_node(),
         ],
         "connections": {
-            webhook_id: {"main": [[{"node": "Code", "type": "main", "index": 0}]]},
+            "Webhook": {"main": [[{"node": "Code", "type": "main", "index": 0}]]},
             "Code": {"main": [[{"node": "LLM Qualify", "type": "main", "index": 0}]]},
             "LLM Qualify": {"main": [[{"node": "Branch", "type": "main", "index": 0}]]},
-            "Branch": {
-                "main": [
-                    [{"node": "Add to CRM", "type": "main", "index": 0}],
-                    [{"node": "Notify Manager", "type": "main", "index": 0}],
-                ]
-            },
+            "Branch": {"main": [[{"node": "Add to CRM", "type": "main", "index": 0}], [{"node": "Notify Manager", "type": "main", "index": 0}]]},
         },
         "active": False,
         "settings": {"executionOrder": "v1"},
@@ -180,17 +165,13 @@ return {{ json: {{ lead, prompt: `Квалифицируй лида для пр�
     }
 
 
-def _email_classifier_template(spec: dict) -> dict:
-    """Email classifier: IMAP trigger → LLM classify → branch → auto-reply/archive."""
+def _email_classifier(spec: dict) -> dict:
+    """Email classifier: IMAP -> LLM classify -> branch -> actions."""
     return {
         "name": "Email Classifier",
         "nodes": [
             {
-                "parameters": {
-                    "mailbox": "INBOX",
-                    "postProcessAction": "read",
-                    "filters": {},
-                },
+                "parameters": {"mailbox": "INBOX", "postProcessAction": "read"},
                 "name": "Email Trigger",
                 "type": "n8n-nodes-base.emailReadImap",
                 "typeVersion": 1,
@@ -198,7 +179,11 @@ def _email_classifier_template(spec: dict) -> dict:
             },
             {
                 "parameters": {
-                    "jsCode": "return { json: { prompt: `Классифицируй email:\\n\\nОт: ${$json.from}\\nТема: ${$json.subject}\\nТекст: ${$json.text}\\n\\nВерни JSON: {\\"category\\": \\"support/sales/spam/important\\", \\"priority\\": \\"high/medium/low\\", \\"action\\": \\"reply/forward/archive\\"}` } };",
+                    "jsCode": (
+                        "const prompt = 'Классифицируй email. От: ' + $json.from + ', Тема: ' + $json.subject + "
+                        "', Текст: ' + $json.text + '. Верни JSON: {category, priority, action}';\\n"
+                        "return { json: { prompt } };"
+                    ),
                 },
                 "name": "Code",
                 "type": "n8n-nodes-base.code",
@@ -225,31 +210,29 @@ def _email_classifier_template(spec: dict) -> dict:
                 "position": [900, 300],
             },
         ],
-        "connections": {},
+        "connections": {
+            "Email Trigger": {"main": [[{"node": "Code", "type": "main", "index": 0}]]},
+            "Code": {"main": [[{"node": "LLM Classify", "type": "main", "index": 0}]]},
+            "LLM Classify": {"main": [[{"node": "Branch", "type": "main", "index": 0}]]},
+        },
         "active": False,
     }
 
 
-def _rag_chatbot_template(spec: dict) -> dict:
-    """RAG chatbot: Telegram → LLM with context from pgvector → respond."""
+def _rag_chatbot(spec: dict) -> dict:
+    """RAG chatbot: Telegram -> pgvector -> LLM -> respond."""
     return {
         "name": "RAG Chatbot",
         "nodes": [
             {
-                "parameters": {
-                    "updates": ["message"],
-                    "additionalFields": {},
-                },
+                "parameters": {"updates": ["message"]},
                 "name": "Telegram Trigger",
                 "type": "n8n-nodes-base.telegramTrigger",
                 "typeVersion": 1,
                 "position": [240, 300],
             },
             {
-                "parameters": {
-                    "query": "={{$json.message.text}}",
-                    "topK": 5,
-                },
+                "parameters": {"query": "={{$json.message.text}}", "topK": 5},
                 "name": "pgvector Search",
                 "type": "n8n-nodes-base.postgres",
                 "typeVersion": 2.3,
@@ -257,7 +240,11 @@ def _rag_chatbot_template(spec: dict) -> dict:
             },
             {
                 "parameters": {
-                    "jsCode": "return { json: { prompt: `Ответь на вопрос пользователя используя контекст:\\n\\nКонтекст: ${JSON.stringify($json.results)}\\n\\nВопрос: ${$json.query}` } };",
+                    "jsCode": (
+                        "const prompt = 'Ответь на вопрос пользователя используя контекст: ' + "
+                        "JSON.stringify($json.results) + '. Вопрос: ' + $json.query;\\n"
+                        "return { json: { prompt } };"
+                    ),
                 },
                 "name": "Build Prompt",
                 "type": "n8n-nodes-base.code",
@@ -297,12 +284,12 @@ def _rag_chatbot_template(spec: dict) -> dict:
     }
 
 
-def _custom_template(spec: dict) -> dict:
-    """Generic webhook → LLM → response."""
+def _custom_webhook(spec: dict) -> dict:
+    """Generic webhook -> LLM -> response."""
     return {
         "name": "Custom AI Agent",
         "nodes": [
-            BASE_NODES["webhook"],
+            _webhook_node(),
             {
                 "parameters": {
                     "method": "POST",
@@ -315,8 +302,11 @@ def _custom_template(spec: dict) -> dict:
                 "typeVersion": 4.1,
                 "position": [500, 300],
             },
-            BASE_NODES["respond"],
+            _respond_node(),
         ],
-        "connections": {},
+        "connections": {
+            "Webhook": {"main": [[{"node": "LLM", "type": "main", "index": 0}]]},
+            "LLM": {"main": [[{"node": "Respond", "type": "main", "index": 0}]]},
+        },
         "active": False,
     }
